@@ -20,6 +20,23 @@ type Config struct {
 	SubjectTokens []authn.AuthenticatorConfig `yaml:"subjectTokens"`
 	// Defaults contains default token settings.
 	Defaults TokenDefaults `yaml:"defaults"`
+	// WorkloadAuth configures how the TTS authenticates the requesting workload
+	// (the entity calling /token_endpoint). Optional — defaults to header mode.
+	WorkloadAuth WorkloadAuthYAML `yaml:"workloadAuth,omitempty"`
+}
+
+// WorkloadAuthYAML is the YAML config for workload authentication.
+//
+// Modes:
+//   - "header" (default): trust the X-Kontxt-Workload header. Backwards-compat.
+//   - "jwt-svid": require an actor_token JWT-SVID; verify via JWTSvid config.
+//
+// "jwt-svid" implements draft-araut-oauth-transaction-tokens-for-agents-02
+// workload authentication using RFC 8693 §2.1 actor_token. When JWTSvid.RequirePoP
+// is true, callers must also present a Workload Proof Token in X-WIMSE-WPT.
+type WorkloadAuthYAML struct {
+	Mode    string        `yaml:"mode,omitempty"`
+	JWTSvid JWTSVIDConfig `yaml:"jwtSvid,omitempty"`
 }
 
 // TokenDefaults contains default token configuration.

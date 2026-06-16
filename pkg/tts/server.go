@@ -48,6 +48,23 @@ func NewServer(cfg *Config) (*Server, error) {
 	// verifier would fail TLS or DNS depending on the deployment.
 	handler.SetVerifier(newLocalVerifier(keyMgr, cfg.TrustDomain))
 
+	// Build the workload authenticator from config. When mode=jwt-svid the
+	// TTS requires callers to present an RFC 8693 `actor_token` JWT-SVID and
+	// (optionally) a Workload Proof Token, instead of trusting the
+	// X-Kontxt-Workload header. Default is "header" mode (backwards-compat).
+	switch cfg.WorkloadAuth.Mode {
+	case "", "header":
+		// keep default HeaderWorkloadAuthenticator set by NewHandler
+	case "jwt-svid":
+		wa, err := NewJWTSVIDWorkloadAuthenticator(cfg.WorkloadAuth.JWTSvid)
+		if err != nil {
+			return nil, fmt.Errorf("workloadAuth (jwt-svid): %w", err)
+		}
+		handler.SetWorkloadAuthenticator(wa)
+	default:
+		return nil, fmt.Errorf("workloadAuth.mode %q is not supported (use 'header' or 'jwt-svid')", cfg.WorkloadAuth.Mode)
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("POST /token_endpoint", handler)
 	mux.Handle("GET /.well-known/jwks.json", keyMgr.JWKSHandler())

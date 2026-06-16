@@ -24,12 +24,13 @@ type TokenVerifier interface {
 
 // Handler processes RFC 8693 token exchange requests and issues TxTokens.
 type Handler struct {
-	router      *authn.Router
-	keyManager  *keys.Manager
-	verifier    TokenVerifier // for token replacement (verifying existing TxTokens)
-	issuer      string
-	trustDomain string
-	lifetime    time.Duration
+	router       *authn.Router
+	keyManager   *keys.Manager
+	verifier     TokenVerifier         // for token replacement (verifying existing TxTokens)
+	workloadAuth WorkloadAuthenticator // authenticates the requesting workload (header or JWT-SVID)
+	issuer       string
+	trustDomain  string
+	lifetime     time.Duration
 	// issuanceRules holds the current compiled rule set. Stored as an
 	// atomic.Pointer so SetIssuanceRules (called from the rule-streaming
 	// goroutine) and ServeHTTP (called from the HTTP server's request
@@ -39,20 +40,30 @@ type Handler struct {
 	issuanceRules atomic.Pointer[[]IssuanceRule]
 }
 
-// NewHandler creates a new token exchange handler.
+// NewHandler creates a new token exchange handler. The workload authenticator
+// defaults to HeaderWorkloadAuthenticator (preserves pre-WIMSE-extension behavior);
+// callers can override via SetWorkloadAuthenticator.
 func NewHandler(router *authn.Router, keyManager *keys.Manager, issuer, trustDomain string, lifetime time.Duration) *Handler {
 	return &Handler{
-		router:      router,
-		keyManager:  keyManager,
-		issuer:      issuer,
-		trustDomain: trustDomain,
-		lifetime:    lifetime,
+		router:       router,
+		keyManager:   keyManager,
+		workloadAuth: HeaderWorkloadAuthenticator{},
+		issuer:       issuer,
+		trustDomain:  trustDomain,
+		lifetime:     lifetime,
 	}
 }
 
 // SetVerifier sets the TxToken verifier for token replacement support.
 func (h *Handler) SetVerifier(v TokenVerifier) {
 	h.verifier = v
+}
+
+// SetWorkloadAuthenticator overrides the workload authenticator. Set this to
+// a JWTSVIDWorkloadAuthenticator to enforce that callers present a verifiable
+// WIMSE JWT-SVID (and optionally a Workload Proof Token) as `actor_token`.
+func (h *Handler) SetWorkloadAuthenticator(wa WorkloadAuthenticator) {
+	h.workloadAuth = wa
 }
 
 // SetIssuanceRules atomically replaces the compiled issuance rules evaluated
@@ -136,7 +147,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	workloadID := identifyWorkload(r)
+	workloadID, err := h.workloadAuth.AuthenticateWorkload(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid_workload", err.Error())
+		return
+	}
 
 	// Evaluate CEL issuance rules (if configured)
 	if rules := h.loadIssuanceRules(); len(rules) > 0 {
@@ -207,7 +222,11 @@ func (h *Handler) handleReplacement(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 
-	workloadID := identifyWorkload(r)
+	workloadID, err := h.workloadAuth.AuthenticateWorkload(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid_workload", err.Error())
+		return
+	}
 
 	// draft-araut §3.3.1: when the existing TxToken carries the agents
 	// extension, req_wl is a COMMA-SEPARATED chain — we append, not replace.

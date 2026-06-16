@@ -72,10 +72,43 @@ To keep base-draft consumers unaffected, kontxt only appends when the
 inbound TxToken already carries `agentic_ctx`. Replacements of base-draft
 tokens continue to overwrite `req_wl`.
 
+## Workload authentication (header vs JWT-SVID + WPT)
+
+By default kontxt trusts the `X-Kontxt-Workload` request header — the
+"header" mode preserves backwards-compatibility with the base-draft
+behavior. For deployments that want the workload identity in
+`act.sub` / `agentic_ctx.current_actor` to be **cryptographically anchored**,
+configure `workloadAuth.mode: jwt-svid`. In that mode the caller must
+present an RFC 8693 `actor_token` JWT-SVID, and kontxt verifies it against
+a configured trust-domain JWKS (a WIMSE workload-CA). When
+`requirePoP: true` is also set, the caller must additionally present a
+Workload Proof Token in the `X-WIMSE-WPT` header — kontxt verifies the
+WPT's signature against the holder key (whose RFC 7638 thumbprint must
+match the SVID's `cnf.jkt`) and binds the proof to the request's method +
+URL with a freshness window. This makes the agents-extension claims
+cryptographically anchored end-to-end.
+
+Config block (added to the existing kontxt YAML):
+
+```yaml
+workloadAuth:
+  mode: jwt-svid               # default "header"; or "jwt-svid"
+  jwtSvid:
+    jwksUrl:        http://workload-ca:9099/keys
+    expectedIssuer: http://workload-ca:9099
+    audience:       kontxt        # optional aud check on the SVID
+    requirePoP:     true          # require X-WIMSE-WPT bound to the SVID
+    popMaxAgeSeconds: 30          # default
+```
+
+When `mode: jwt-svid` and the actor_token is missing or invalid, the
+request fails with `401 invalid_workload`. When `requirePoP: true` and
+the WPT is missing/forged/stale/url-mismatched, same `401 invalid_workload`.
+
 ## How to invoke
 
-Callers signal "I'm an agent" by setting the existing `X-Kontxt-Workload`
-header on the `POST /token_endpoint` request:
+In "header" mode, callers signal "I'm an agent" by setting the existing
+`X-Kontxt-Workload` header on the `POST /token_endpoint` request:
 
 ```http
 POST /token_endpoint HTTP/1.1
@@ -125,6 +158,41 @@ For a replacement where the inbound TxToken carries the agents extension:
   unknown claims are ignored.
 - Replacement of a base-draft-only TxToken stays base-draft-only — kontxt
   doesn't synthesize agents claims out of thin air.
+- The default `workloadAuth.mode` is `header`, preserving the previous
+  trust-the-header behavior. Existing deployments don't need to change
+  config to upgrade.
+
+## Wire example — jwt-svid mode with PoP
+
+```http
+POST /token_endpoint HTTP/1.1
+Host: kontxt.svc.cluster.local:8080
+Content-Type: application/x-www-form-urlencoded
+X-WIMSE-WPT: <fresh WPT JWT, htu=http://kontxt.svc.cluster.local:8080/token_endpoint>
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=<keycloak access token>
+&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&actor_token=<workload SVID JWT, cnf.jkt = thumbprint of WPT holder key>
+&actor_token_type=urn:ietf:params:oauth:token-type:jwt
+&requested_token_type=urn:ietf:params:oauth:token-type:txn_token
+&scope=trade.stocks
+&request_details=%7B%22action%22%3A%22BUY%22%7D
+```
+
+kontxt does:
+1. Verifies the SVID's signature against `jwksUrl`, `iss` matches
+   `expectedIssuer`, optional `aud` matches `audience`, and `exp` is in
+   the future.
+2. Extracts `cnf.jkt` from the SVID.
+3. Verifies the WPT: parses the embedded `jwk` header, computes its RFC
+   7638 thumbprint, requires equality with `cnf.jkt`. Verifies the WPT
+   signature using that jwk. Checks `htm == "POST"`, `htu` matches the
+   request URL reconstructed from the `Host` header, `iat` within
+   `popMaxAgeSeconds`.
+4. Uses the SVID's `sub` as the verified workload id — that becomes
+   `act.sub` (initial issuance) or `agentic_ctx.current_actor` (every
+   replacement). The `X-Kontxt-Workload` header, if present, is **ignored**.
 
 See test coverage in `pkg/token/token_test.go` (`TestNewTxToken_AgentsExtension_*`)
 and `pkg/tts/handler_test.go` (`TestHandler_AgentsExtension_*`).
