@@ -796,3 +796,233 @@ func TestSetIssuanceRules_TargetNamespacesDeepCopied(t *testing.T) {
 	require.Len(t, loaded, 1)
 	assert.Equal(t, []string{"team-alpha", "team-beta"}, loaded[0].TargetNamespaces)
 }
+
+// ── draft-araut-oauth-transaction-tokens-for-agents-02 ──────────────────────
+
+// doTokenExchangeWithWorkload sends a request including the X-Kontxt-Workload
+// header so the handler populates the agents-extension claims.
+func doTokenExchangeWithWorkload(handler http.Handler, params url.Values, workloadID string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/token_endpoint", strings.NewReader(params.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if workloadID != "" {
+		req.Header.Set("X-Kontxt-Workload", workloadID)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestHandler_AgentsExtension_InitialIssuance asserts that on an
+// access-token-subject exchange with X-Kontxt-Workload set, the issued
+// TxToken carries act + agentic_ctx with hop_count=1 and
+// current_actor == originator == the requesting workload.
+func TestHandler_AgentsExtension_InitialIssuance(t *testing.T) {
+	idpServer, idpKeyMgr, handler := testSetup(t)
+	subjectToken := createSubjectToken(t, idpKeyMgr, idpServer.URL, jwt.MapClaims{
+		"iss":   idpServer.URL,
+		"aud":   "test-app",
+		"email": "user@example.com",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"iat":   time.Now().Unix(),
+	})
+
+	agent := "spiffe://harness.local/orchestrator"
+	params := url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {token.SubjectTokenTypeAccessToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data"},
+	}
+	rec := doTokenExchangeWithWorkload(handler, params, agent)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp TokenExchangeResponse
+	json.NewDecoder(rec.Body).Decode(&resp)
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, _ := parser.ParseUnverified(resp.AccessToken, jwt.MapClaims{})
+	mc := parsed.Claims.(jwt.MapClaims)
+
+	require.Contains(t, mc, "act")
+	act := mc["act"].(map[string]any)
+	assert.Equal(t, agent, act["sub"])
+
+	require.Contains(t, mc, "agentic_ctx")
+	ac := mc["agentic_ctx"].(map[string]any)
+	assert.Equal(t, agent, ac["current_actor"])
+	assert.Equal(t, agent, ac["originator"])
+	cm := ac["chain_metadata"].(map[string]any)
+	assert.Equal(t, float64(1), cm["hop_count"])
+
+	// req_wl is single-valued at hop 1.
+	assert.Equal(t, agent, mc["req_wl"])
+}
+
+// TestHandler_AgentsExtension_BaseDraftOnly_NoWorkloadHeader asserts that
+// when X-Kontxt-Workload is absent, no act/agentic_ctx are emitted —
+// backwards compatibility with the base draft is preserved.
+func TestHandler_AgentsExtension_BaseDraftOnly_NoWorkloadHeader(t *testing.T) {
+	idpServer, idpKeyMgr, handler := testSetup(t)
+	subjectToken := createSubjectToken(t, idpKeyMgr, idpServer.URL, jwt.MapClaims{
+		"iss":   idpServer.URL,
+		"aud":   "test-app",
+		"email": "user@example.com",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"iat":   time.Now().Unix(),
+	})
+	params := url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {token.SubjectTokenTypeAccessToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data"},
+	}
+	rec := doTokenExchange(handler, params)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp TokenExchangeResponse
+	json.NewDecoder(rec.Body).Decode(&resp)
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, _ := parser.ParseUnverified(resp.AccessToken, jwt.MapClaims{})
+	mc := parsed.Claims.(jwt.MapClaims)
+
+	_, hasAct := mc["act"]
+	_, hasAC := mc["agentic_ctx"]
+	assert.False(t, hasAct, "act must be omitted when no workload header")
+	assert.False(t, hasAC, "agentic_ctx must be omitted when no workload header")
+}
+
+// TestHandler_AgentsExtension_Replacement asserts §3.3.1 replacement rules:
+//   - act MUST NOT change
+//   - originator MUST NOT change
+//   - current_actor updates to the new requesting workload
+//   - hop_count increments by 1
+//   - req_wl is APPENDED (comma-separated chain)
+//   - txn / sub / tctx preserved
+func TestHandler_AgentsExtension_Replacement(t *testing.T) {
+	idpServer, idpKeyMgr, handler := testSetup(t)
+	ttsKeyMgr := handler.keyManager
+	jwksServer := httptest.NewServer(ttsKeyMgr.JWKSHandler())
+	defer jwksServer.Close()
+	handler.SetVerifier(verify.New(jwksServer.URL, "trust-domain.example.com"))
+
+	subjectToken := createSubjectToken(t, idpKeyMgr, idpServer.URL, jwt.MapClaims{
+		"iss":   idpServer.URL,
+		"aud":   "test-app",
+		"email": "alice@example.com",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"iat":   time.Now().Unix(),
+	})
+
+	// Hop 1: initial issuance by the orchestrator (frontdoor analog).
+	originator := "spiffe://harness.local/orchestrator"
+	rec1 := doTokenExchangeWithWorkload(handler, url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {token.SubjectTokenTypeAccessToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data write:reports"},
+		"request_details":      {`{"purpose":"earnings"}`},
+	}, originator)
+	require.Equal(t, http.StatusOK, rec1.Code)
+	var r1 TokenExchangeResponse
+	json.NewDecoder(rec1.Body).Decode(&r1)
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed1, _, _ := parser.ParseUnverified(r1.AccessToken, jwt.MapClaims{})
+	mc1 := parsed1.Claims.(jwt.MapClaims)
+	originalTxn := mc1["txn"].(string)
+
+	// Hop 2: replacement by a downstream agent narrowing the scope.
+	nextAgent := "spiffe://harness.local/analyst"
+	rec2 := doTokenExchangeWithWorkload(handler, url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {r1.AccessToken},
+		"subject_token_type":   {token.SubjectTokenTypeTxnToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data"},
+	}, nextAgent)
+	require.Equal(t, http.StatusOK, rec2.Code)
+	var r2 TokenExchangeResponse
+	json.NewDecoder(rec2.Body).Decode(&r2)
+
+	parsed2, _, _ := parser.ParseUnverified(r2.AccessToken, jwt.MapClaims{})
+	mc2 := parsed2.Claims.(jwt.MapClaims)
+
+	// Invariants
+	assert.Equal(t, originalTxn, mc2["txn"], "txn preserved")
+	assert.Equal(t, "alice@example.com", mc2["sub"], "sub preserved")
+	assert.Equal(t, "read:data", mc2["scope"], "scope narrowed")
+
+	// act immutable
+	require.Contains(t, mc2, "act")
+	assert.Equal(t, originator, mc2["act"].(map[string]any)["sub"], "act MUST NOT change")
+
+	// agentic_ctx: current_actor updates, originator preserved, hop_count++
+	require.Contains(t, mc2, "agentic_ctx")
+	ac2 := mc2["agentic_ctx"].(map[string]any)
+	assert.Equal(t, nextAgent, ac2["current_actor"], "current_actor = new requester")
+	assert.Equal(t, originator, ac2["originator"], "originator preserved across replacement")
+	assert.Equal(t, float64(2), ac2["chain_metadata"].(map[string]any)["hop_count"], "hop_count += 1")
+
+	// req_wl: comma-separated chain
+	assert.Equal(t, originator+","+nextAgent, mc2["req_wl"], "req_wl appended, not replaced")
+
+	// tctx preserved
+	tctx2 := mc2["tctx"].(map[string]any)
+	assert.Equal(t, "earnings", tctx2["purpose"])
+}
+
+// TestHandler_AgentsExtension_ReplacementWithoutOriginalActsClaims asserts
+// that if the existing TxToken was issued in base-draft-only mode (no
+// agentic_ctx), the replacement STAYS base-draft-only and does NOT
+// synthesize agents claims out of thin air.
+func TestHandler_AgentsExtension_ReplacementWithoutOriginalActsClaims(t *testing.T) {
+	idpServer, idpKeyMgr, handler := testSetup(t)
+	ttsKeyMgr := handler.keyManager
+	jwksServer := httptest.NewServer(ttsKeyMgr.JWKSHandler())
+	defer jwksServer.Close()
+	handler.SetVerifier(verify.New(jwksServer.URL, "trust-domain.example.com"))
+
+	subjectToken := createSubjectToken(t, idpKeyMgr, idpServer.URL, jwt.MapClaims{
+		"iss":   idpServer.URL,
+		"aud":   "test-app",
+		"email": "user@example.com",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"iat":   time.Now().Unix(),
+	})
+
+	// Hop 1: no X-Kontxt-Workload → base-draft-only token.
+	rec1 := doTokenExchange(handler, url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {token.SubjectTokenTypeAccessToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data"},
+	})
+	require.Equal(t, http.StatusOK, rec1.Code)
+	var r1 TokenExchangeResponse
+	json.NewDecoder(rec1.Body).Decode(&r1)
+
+	// Hop 2: replacement WITH X-Kontxt-Workload, but the inbound token has
+	// no agentic_ctx — stays base-draft.
+	rec2 := doTokenExchangeWithWorkload(handler, url.Values{
+		"grant_type":           {token.GrantType},
+		"subject_token":        {r1.AccessToken},
+		"subject_token_type":   {token.SubjectTokenTypeTxnToken},
+		"requested_token_type": {token.RequestedTokenType},
+		"scope":                {"read:data"},
+	}, "spiffe://harness.local/late-comer")
+	require.Equal(t, http.StatusOK, rec2.Code)
+	var r2 TokenExchangeResponse
+	json.NewDecoder(rec2.Body).Decode(&r2)
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed2, _, _ := parser.ParseUnverified(r2.AccessToken, jwt.MapClaims{})
+	mc2 := parsed2.Claims.(jwt.MapClaims)
+
+	_, hasAct := mc2["act"]
+	_, hasAC := mc2["agentic_ctx"]
+	assert.False(t, hasAct, "act must not be synthesized on replacement of a base-draft token")
+	assert.False(t, hasAC, "agentic_ctx must not be synthesized on replacement of a base-draft token")
+}

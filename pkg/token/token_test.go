@@ -362,3 +362,117 @@ func TestNewTxToken_JSONRoundTrip(t *testing.T) {
 	assert.Equal(t, "value", decoded.TransactionContext["key"])
 	assert.Equal(t, "10.0.0.1", decoded.RequesterContext["ip"])
 }
+
+// ── draft-araut-oauth-transaction-tokens-for-agents-02 ──────────────────────
+
+// TestNewTxToken_AgentsExtension_Issuance asserts the shape of a token minted
+// at initial issuance with act + agentic_ctx populated. Mirrors the §3.4
+// example: hop_count=1, current_actor == originator.
+func TestNewTxToken_AgentsExtension_Issuance(t *testing.T) {
+	key := generateTestKey(t)
+	agent := "spiffe://cluster.local/ns/default/sa/orchestrator"
+	claims := Claims{
+		Issuer:             "https://tts.example.com",
+		Audience:           "trust-domain.example.com",
+		Subject:            "alice@example.com",
+		Scope:              "trade.stocks",
+		RequestingWorkload: agent,
+		Act:                &ActClaim{Sub: agent},
+		AgenticContext: &AgenticContext{
+			CurrentActor: agent,
+			Originator:   agent,
+			ChainMetadata: ChainMetadata{
+				HopCount: 1,
+			},
+		},
+	}
+	tokenString, err := New(claims, key, "test-kid", 15*time.Second)
+	require.NoError(t, err)
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, err := parser.ParseUnverified(tokenString, jwt.MapClaims{})
+	require.NoError(t, err)
+	mc := parsed.Claims.(jwt.MapClaims)
+
+	act, ok := mc["act"].(map[string]any)
+	require.True(t, ok, "act claim must be present")
+	assert.Equal(t, agent, act["sub"])
+
+	ac, ok := mc["agentic_ctx"].(map[string]any)
+	require.True(t, ok, "agentic_ctx claim must be present")
+	assert.Equal(t, agent, ac["current_actor"])
+	assert.Equal(t, agent, ac["originator"])
+	cm, ok := ac["chain_metadata"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(1), cm["hop_count"])
+	assert.Empty(t, cm["min_assurance_level"]) // not set in this case
+}
+
+// TestNewTxToken_BaseDraftOnly_OmitsAgentsClaims confirms that when Act and
+// AgenticContext are not set, the issued JWT contains no `act` or
+// `agentic_ctx` keys — backwards compatibility with the base draft.
+func TestNewTxToken_BaseDraftOnly_OmitsAgentsClaims(t *testing.T) {
+	key := generateTestKey(t)
+	claims := Claims{
+		Issuer:             "https://tts.example.com",
+		Audience:           "trust-domain.example.com",
+		Subject:            "user@example.com",
+		Scope:              "read:data",
+		RequestingWorkload: "sa:legacy",
+	}
+	tokenString, err := New(claims, key, "test-kid", 15*time.Second)
+	require.NoError(t, err)
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, err := parser.ParseUnverified(tokenString, jwt.MapClaims{})
+	require.NoError(t, err)
+	mc := parsed.Claims.(jwt.MapClaims)
+
+	_, hasAct := mc["act"]
+	_, hasAC := mc["agentic_ctx"]
+	assert.False(t, hasAct, "act must be omitted when not set")
+	assert.False(t, hasAC, "agentic_ctx must be omitted when not set")
+}
+
+// TestNewTxToken_AgentsExtension_WithDeploymentFields exercises the optional
+// posture/prov/identity/risk fields from §3.5.2.
+func TestNewTxToken_AgentsExtension_WithDeploymentFields(t *testing.T) {
+	key := generateTestKey(t)
+	claims := Claims{
+		Issuer:             "https://tts.example.com",
+		Audience:           "trust-domain.example.com",
+		Subject:            "user@example.com",
+		Scope:              "read:data",
+		RequestingWorkload: "spiffe://prod/agent",
+		Act:                &ActClaim{Sub: "spiffe://prod/agent"},
+		AgenticContext: &AgenticContext{
+			CurrentActor: "spiffe://prod/agent",
+			Originator:   "spiffe://prod/agent",
+			ChainMetadata: ChainMetadata{
+				HopCount:          2,
+				MinAssuranceLevel: "low",
+			},
+			Posture: map[string]any{"tee": "aws-nitro-enclave", "assurance": "high"},
+			Provenance: map[string]any{
+				"manifest_hash": "sha256:4455aabb",
+			},
+		},
+	}
+	tokenString, err := New(claims, key, "test-kid", 15*time.Second)
+	require.NoError(t, err)
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, err := parser.ParseUnverified(tokenString, jwt.MapClaims{})
+	require.NoError(t, err)
+	mc := parsed.Claims.(jwt.MapClaims)
+	ac := mc["agentic_ctx"].(map[string]any)
+	cm := ac["chain_metadata"].(map[string]any)
+	assert.Equal(t, float64(2), cm["hop_count"])
+	assert.Equal(t, "low", cm["min_assurance_level"])
+	posture, _ := ac["posture"].(map[string]any)
+	require.NotNil(t, posture)
+	assert.Equal(t, "aws-nitro-enclave", posture["tee"])
+	prov, _ := ac["prov"].(map[string]any)
+	require.NotNil(t, prov)
+	assert.Equal(t, "sha256:4455aabb", prov["manifest_hash"])
+}

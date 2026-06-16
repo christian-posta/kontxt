@@ -102,6 +102,37 @@ func extractClaims(mc jwt.MapClaims) *token.Claims {
 		claims.RequesterContext = rctx
 	}
 
+	// Agents extension (draft-araut). Absent for base-draft-only tokens.
+	if act, ok := mc["act"].(map[string]any); ok {
+		if sub, _ := act["sub"].(string); sub != "" {
+			claims.Act = &token.ActClaim{Sub: sub}
+		}
+	}
+	if ac, ok := mc["agentic_ctx"].(map[string]any); ok {
+		ctx := &token.AgenticContext{}
+		ctx.CurrentActor, _ = ac["current_actor"].(string)
+		ctx.Originator, _ = ac["originator"].(string)
+		if cm, ok := ac["chain_metadata"].(map[string]any); ok {
+			if hc, ok := cm["hop_count"].(float64); ok {
+				ctx.ChainMetadata.HopCount = int(hc)
+			}
+			ctx.ChainMetadata.MinAssuranceLevel, _ = cm["min_assurance_level"].(string)
+		}
+		if p, ok := ac["posture"].(map[string]any); ok {
+			ctx.Posture = p
+		}
+		if p, ok := ac["prov"].(map[string]any); ok {
+			ctx.Provenance = p
+		}
+		if id, ok := ac["identity"].(map[string]any); ok {
+			ctx.Identity = id
+		}
+		if rk, ok := ac["risk"].(map[string]any); ok {
+			ctx.Risk = rk
+		}
+		claims.AgenticContext = ctx
+	}
+
 	return claims
 }
 

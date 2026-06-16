@@ -42,6 +42,15 @@ func New(claims Claims, key *rsa.PrivateKey, kid string, lifetime time.Duration)
 		jwtClaims["rctx"] = claims.RequesterContext
 	}
 
+	// draft-araut-oauth-transaction-tokens-for-agents-02 claims, omitted when
+	// the caller didn't populate them (base-draft-only issuance).
+	if claims.Act != nil {
+		jwtClaims["act"] = claims.Act
+	}
+	if claims.AgenticContext != nil {
+		jwtClaims["agentic_ctx"] = claims.AgenticContext
+	}
+
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwtClaims)
 	token.Header["typ"] = TypeHeader
 	token.Header["kid"] = kid

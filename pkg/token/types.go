@@ -1,5 +1,15 @@
 // Package token provides types and utilities for creating and working with
-// Transaction Tokens (TxTokens) as defined in draft-ietf-oauth-transaction-tokens-08.
+// Transaction Tokens (TxTokens).
+//
+// Standards:
+//   - draft-ietf-oauth-transaction-tokens-08 (base) — txn, tctx, rctx, req_wl
+//   - draft-araut-oauth-transaction-tokens-for-agents-02 (extension) — `act`
+//     claim per RFC 8693, `agentic_ctx` (current_actor / originator /
+//     chain_metadata), and `req_wl` as a comma-separated chain across hops
+//
+// The agents-extension claims are populated whenever an Act value is provided
+// at initial issuance and preserved/updated according to §3.3.1 across
+// replacement exchanges. Tokens minted without Act stay base-draft-compliant.
 package token
 
 // RFC 8693 and TxToken constants.
@@ -58,4 +68,68 @@ type Claims struct {
 	// RequesterContext contains environmental metadata about how the request arrived.
 	// Populated from request_context.
 	RequesterContext map[string]any `json:"rctx,omitempty"`
+
+	// Agents-extension claims
+	// (draft-araut-oauth-transaction-tokens-for-agents-02).
+
+	// Act is the RFC 8693 actor claim: the agent identity that obtained the
+	// original access token. Set at initial issuance, MUST NOT change across
+	// replacements (§3.3.1). Nil when issuing a base-draft-only TxToken.
+	Act *ActClaim `json:"act,omitempty"`
+
+	// AgenticContext carries multi-agent chain metadata: who is currently
+	// executing the transaction, who initiated it, hop count, monotonic
+	// min_assurance_level, etc. (§3.5). Nil when issuing a
+	// base-draft-only TxToken.
+	AgenticContext *AgenticContext `json:"agentic_ctx,omitempty"`
+}
+
+// ActClaim is the RFC 8693 `act` claim shape. The draft (§3.2.1, §3.3.1)
+// describes it as immutable across replacements; only `sub` is required by
+// kontxt, but additional fields are permitted by RFC 8693 and preserved as-is.
+type ActClaim struct {
+	Sub string `json:"sub"`
+}
+
+// AgenticContext is the `agentic_ctx` claim defined by
+// draft-araut-oauth-transaction-tokens-for-agents-02 §3.5.
+//
+// Lifecycle (§3.3.1, §3.5.1):
+//   - At initial issuance: CurrentActor = Originator = the requesting agent;
+//     ChainMetadata.HopCount = 1.
+//   - At each replacement where the caller is an agent: CurrentActor is
+//     updated to the new agent; Originator is preserved; HopCount += 1;
+//     MinAssuranceLevel (if used) is recomputed as min(existing, new) —
+//     monotonic attenuation (§4.2).
+type AgenticContext struct {
+	// CurrentActor is the agent currently executing the transaction.
+	// Updated at every replacement.
+	CurrentActor string `json:"current_actor"`
+
+	// Originator is the agent that initiated the transaction chain.
+	// Immutable across replacements.
+	Originator string `json:"originator"`
+
+	// ChainMetadata tracks chain progression across hops.
+	ChainMetadata ChainMetadata `json:"chain_metadata"`
+
+	// Posture, Provenance, Identity, Risk: deployment-specific informative
+	// fields per §3.5.2. Modeled as a free-form map so trust domains can
+	// populate them without kontxt's types having to enumerate every shape.
+	// Each, when nil, is omitted from the serialized claim.
+	Posture    map[string]any `json:"posture,omitempty"`
+	Provenance map[string]any `json:"prov,omitempty"`
+	Identity   map[string]any `json:"identity,omitempty"`
+	Risk       map[string]any `json:"risk,omitempty"`
+}
+
+// ChainMetadata is the `agentic_ctx.chain_metadata` sub-claim (§3.5.1).
+type ChainMetadata struct {
+	// HopCount is set to 1 at initial issuance and incremented at each
+	// replacement where the caller is identified as an agent.
+	HopCount int `json:"hop_count"`
+
+	// MinAssuranceLevel is the monotonic-min across all agents in the chain.
+	// Empty when assurance-level tracking isn't in use.
+	MinAssuranceLevel string `json:"min_assurance_level,omitempty"`
 }

@@ -165,6 +165,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		RequesterContext:   req.RequestContext,
 	}
 
+	// draft-araut-oauth-transaction-tokens-for-agents-02 (§3.5.1):
+	// when the caller declared its agent identity via X-Kontxt-Workload,
+	// populate the agents-extension claims. At initial issuance the same
+	// identity fills act.sub, agentic_ctx.current_actor, and
+	// agentic_ctx.originator; HopCount starts at 1.
+	if workloadID != "" && workloadID != "unknown" && workloadID != "authenticated-workload" {
+		claims.Act = &token.ActClaim{Sub: workloadID}
+		claims.AgenticContext = &token.AgenticContext{
+			CurrentActor: workloadID,
+			Originator:   workloadID,
+			ChainMetadata: token.ChainMetadata{
+				HopCount:          1,
+				MinAssuranceLevel: r.FormValue("min_assurance_level"),
+			},
+		}
+	}
+
 	h.signAndRespond(w, claims)
 }
 
@@ -192,6 +209,14 @@ func (h *Handler) handleReplacement(w http.ResponseWriter, r *http.Request, req 
 
 	workloadID := identifyWorkload(r)
 
+	// draft-araut §3.3.1: when the existing TxToken carries the agents
+	// extension, req_wl is a COMMA-SEPARATED chain — we append, not replace.
+	// Base-draft-only inbound tokens keep the previous single-valued behavior.
+	nextReqWl := workloadID
+	if existingClaims.AgenticContext != nil && existingClaims.RequestingWorkload != "" {
+		nextReqWl = existingClaims.RequestingWorkload + "," + workloadID
+	}
+
 	// Build replacement TxToken — preserve txn, sub, tctx, rctx from original
 	claims := token.Claims{
 		Issuer:             h.issuer,
@@ -199,12 +224,53 @@ func (h *Handler) handleReplacement(w http.ResponseWriter, r *http.Request, req 
 		TransactionID:      existingClaims.TransactionID,      // PRESERVE txn
 		Subject:            existingClaims.Subject,            // PRESERVE sub
 		Scope:              req.Scope,                         // NARROWED scope
-		RequestingWorkload: workloadID,                        // UPDATED req_wl
+		RequestingWorkload: nextReqWl,                         // APPENDED req_wl (or replaced if base-only)
 		TransactionContext: existingClaims.TransactionContext, // PRESERVE tctx
 		RequesterContext:   existingClaims.RequesterContext,   // PRESERVE rctx
+		Act:                existingClaims.Act,                // PRESERVE act (§3.3.1: MUST NOT modify)
+	}
+
+	// draft-araut §3.3.1: update agentic_ctx on replacement when the caller
+	// is an agent. current_actor moves to the new requester; originator and
+	// the rest of the chain are preserved; hop_count += 1; min_assurance_level
+	// (if both sides have it) is recomputed as min(existing, new) — monotonic
+	// attenuation (§4.2). When the existing token had no agentic_ctx (issued
+	// in base-draft-only mode), we leave the replacement base-draft-only too.
+	if existingClaims.AgenticContext != nil {
+		next := *existingClaims.AgenticContext // shallow copy of the existing context
+		next.CurrentActor = workloadID
+		next.ChainMetadata.HopCount = existingClaims.AgenticContext.ChainMetadata.HopCount + 1
+		if newAssurance := r.FormValue("min_assurance_level"); newAssurance != "" &&
+			next.ChainMetadata.MinAssuranceLevel != "" {
+			next.ChainMetadata.MinAssuranceLevel = minAssurance(next.ChainMetadata.MinAssuranceLevel, newAssurance)
+		}
+		claims.AgenticContext = &next
 	}
 
 	h.signAndRespond(w, claims)
+}
+
+// minAssurance returns the monotonically-lower of two assurance level strings.
+// Per draft-araut §4.2 the value is opaque to the spec, but a useful ordering
+// for the demo is: low < medium < high. Unknown strings sort last (= effectively
+// "treat as low" — safer default). Documented as a configurable extension point.
+func minAssurance(existing, candidate string) string {
+	order := map[string]int{"low": 0, "medium": 1, "high": 2}
+	e, eok := order[existing]
+	c, cok := order[candidate]
+	if !eok && !cok {
+		return existing // both unknown — keep what was there
+	}
+	if !eok {
+		return existing
+	}
+	if !cok {
+		return candidate
+	}
+	if c < e {
+		return candidate
+	}
+	return existing
 }
 
 // signAndRespond signs the TxToken and writes the RFC 8693 response.

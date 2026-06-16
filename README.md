@@ -4,6 +4,8 @@
 
 kontxt implements [IETF Transaction Tokens](https://datatracker.ietf.org/doc/draft-ietf-oauth-transaction-tokens/) (draft-ietf-oauth-transaction-tokens-08) for Kubernetes, providing short-lived, immutable, cryptographically signed tokens that propagate user identity and authorization context through service call chains. Designed for AI agent workloads where an agent orchestrates calls across multiple services, tools, and APIs.
 
+> **Branch note (`ceposta-agent-tx-draft`):** this branch also implements the AI-agent extension defined by [draft-araut-oauth-transaction-tokens-for-agents-02](https://datatracker.ietf.org/doc/draft-araut-oauth-transaction-tokens-for-agents/) — the `act` claim (immutable agent identity), `agentic_ctx` (current_actor / originator / hop_count / min_assurance_level + deployment-specific posture/prov/identity/risk maps), and `req_wl` as a comma-separated chain across replacement exchanges. See [docs/agents-extension.md](docs/agents-extension.md). Opt-in: callers signal "I'm an agent" via the existing `X-Kontxt-Workload` header; without it, kontxt issues base-draft-only tokens (no behavior change for existing consumers).
+
 ## What TxTokens Unlock
 
 Transaction Tokens enable three capabilities that were **not possible** with any combination of existing tools:
